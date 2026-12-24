@@ -6,155 +6,107 @@
 </a>
 </p>
 
-Use [Wooks](https://wooks.moost.org) composables with [Fastify](https://fastify.dev). This adapter lets you register Wooks-style route handlers on top of an existing Fastify app — unmatched requests automatically fall through to Fastify's not-found handler.
+Use [Wooks](https://wooks.moost.org) route handlers and composables in an existing [Fastify](https://fastify.dev) app. Requests without a Wooks route go on to Fastify.
 
 ## Install
 
 ```bash
-npm install @wooksjs/fastify-adapter @wooksjs/event-http wooks fastify
+npm install @wooksjs/fastify-adapter @wooksjs/event-core @wooksjs/event-http wooks fastify
 ```
 
-## Quick Start
+## Quick start
 
 ```ts
-import Fastify from 'fastify'
-import { WooksFastify } from '@wooksjs/fastify-adapter'
-import { useRouteParams, useRequest, HttpError } from '@wooksjs/event-http'
+import Fastify from "fastify";
+import { WooksFastify } from "@wooksjs/fastify-adapter";
+import { HttpError, useRequest, useRouteParams } from "@wooksjs/event-http";
 
-const app = Fastify()
-const wooks = new WooksFastify(app)
+const app = Fastify();
+const wooks = new WooksFastify(app);
 
-// Return values become the response body
-wooks.get('/hello/:name', () => {
-    const { get } = useRouteParams()
-    return { hello: get('name') }
-})
+wooks.get("/hello/:name", () => {
+    const { get } = useRouteParams();
+    return { hello: get("name") };
+});
 
-// Async handlers work out of the box
-wooks.post('/upload', async () => {
-    const { rawBody } = useRequest()
-    const body = await rawBody()
-    return { received: body.length }
-})
+wooks.post("/upload", async () => {
+    const body = await useRequest().rawBody();
+    return { received: body.length };
+});
 
-// Throw HttpError for error responses
-wooks.get('/protected', () => {
-    throw new HttpError(403, 'Forbidden')
-})
+wooks.get("/protected", () => {
+    throw new HttpError(403, "Forbidden");
+});
 
-app.listen({ port: 3000 }, () => console.log('listening on 3000'))
+await wooks.listen({ port: 3000 });
 ```
 
-## How It Works
+A handler takes no arguments: it reads the request through [composables](https://wooks.moost.org/webapp/composables/) and returns the response body.
 
-`WooksFastify` extends `WooksHttp` and registers a catch-all route in Fastify. When a request comes in:
+## Next to Fastify routes
 
-1. Wooks checks if a matching route is registered
-2. If matched — the Wooks handler runs with full composable support
-3. If not matched — the request falls through to Fastify's not-found handler
-
-This means you can use Wooks composables for your route handlers while still leveraging Fastify's plugin ecosystem:
+`WooksFastify` registers itself as an `onRequest` hook. A request with a Wooks route is answered by Wooks; any other goes on to the routes of Fastify.
 
 ```ts
-import Fastify from 'fastify'
-import { WooksFastify } from '@wooksjs/fastify-adapter'
+import cors from "@fastify/cors";
+import Fastify from "fastify";
+import { WooksFastify } from "@wooksjs/fastify-adapter";
 
-const app = Fastify()
+const app = Fastify();
+await app.register(cors, { origin: true }); // applies to Wooks routes too
 
-// Wooks handles these routes
-const wooks = new WooksFastify(app)
-wooks.get('/api/users', () => {
-    return [{ id: 1, name: 'Alice' }]
-})
+const wooks = new WooksFastify(app);
+wooks.get("/api/users", () => [{ id: 1, name: "Alice" }]);
 
-app.listen({ port: 3000 })
+// handled by Fastify, with its own body parser
+app.post("/legacy", (request) => ({ received: request.body }));
+
+await wooks.listen({ port: 3000 });
 ```
 
-## API
+Register plugins that set headers (CORS, security headers) **before** you create `WooksFastify`: only then are their headers part of the answers of Wooks. Hooks after `onRequest` (`preHandler`, `onSend`, …) do not run for Wooks routes. When both have a route for a path, Wooks answers.
 
-### `new WooksFastify(fastifyApp, options?)`
+## Options
 
-Creates a new adapter instance and registers a catch-all route on the Fastify app.
+`new WooksFastify(app, options?, wooks?)`
 
-| Option           | Type                       | Default | Description                                                                       |
-| ---------------- | -------------------------- | ------- | --------------------------------------------------------------------------------- |
-| `raise404`       | `boolean`                  | `false` | Return 404 from Wooks for unmatched routes instead of using Fastify's not-found   |
-| `onNotFound`     | `() => unknown`            | —       | Custom handler for unmatched routes                                               |
-| `logger`         | `TConsoleBase`             | —       | Custom logger instance                                                            |
-| `router`         | `object`                   | —       | Router options (`ignoreTrailingSlash`, `ignoreCase`, `cacheLimit`)                |
-| `requestLimits`  | `object`                   | —       | Default request body size limits                                                  |
-| `defaultHeaders` | `Record<string, string>`   | —       | Headers added to every response                                                   |
-| `responseClass`  | `typeof WooksHttpResponse` | —       | Custom response class                                                             |
+`options` takes everything that [`createHttpApp()`](https://wooks.moost.org/webapp/) takes (`trustProxy`, `compression`, `requestLimits`, `defaultHeaders`, `transformErrorBody`, `onNotFound`, `logger`, …), and:
 
-### Route Methods
+| Option     | Default | Meaning                                                                                                                                    |
+| ---------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `raise404` | `false` | Wooks answers 404 when neither has a route, instead of the not-found handler of Fastify. `onNotFound` does the same with your own handler. |
+
+`wooks` is a `Wooks` instance of your own. Without it all adapters in the process share one set of routes; pass `new Wooks()` when you create several apps, for example in tests.
+
+## WebSockets
+
+Create the WebSocket app before the server starts:
 
 ```ts
-wooks.get(path, handler)
-wooks.post(path, handler)
-wooks.put(path, handler)
-wooks.patch(path, handler)
-wooks.delete(path, handler)
-wooks.head(path, handler)
-wooks.options(path, handler)
-wooks.all(path, handler)
+import { createWsApp } from "@wooksjs/event-ws";
+
+const ws = createWsApp(wooks);
+wooks.upgrade("/ws", () => ws.upgrade());
+ws.onMessage("echo", "/", () => "hello");
+
+await wooks.listen({ port: 3000 });
 ```
 
-Handlers take **no arguments** — use composables to access request data:
+## Start and stop
 
 ```ts
-wooks.get('/users/:id', () => {
-    const { get } = useRouteParams()
-    const { method, url, rawBody, getIp } = useRequest()
-    const headers = useHeaders()
-    const response = useResponse()
-
-    response.setHeader('x-custom', 'value')
-    return { id: get('id') }
-})
+await wooks.listen({ port: 3000 });
+await wooks.close();
 ```
 
-### `wooks.listen(...args)`
-
-Starts the Fastify server and returns a promise that resolves when listening.
-
-```ts
-await wooks.listen({ port: 3000 })
-```
-
-### `wooks.close()`
-
-Stops the server.
-
-```ts
-await wooks.close()
-```
-
-## Available Composables
-
-These come from `@wooksjs/event-http` and work inside any Wooks handler:
-
-| Composable           | Purpose                                     |
-| -------------------- | ------------------------------------------- |
-| `useRequest()`       | Request method, URL, headers, body, IP      |
-| `useRouteParams()`   | Route parameters (`:id`, etc.)              |
-| `useHeaders()`       | Request headers                             |
-| `useResponse()`      | Set status, headers, cookies, cache control |
-| `useCookies()`       | Read request cookies                        |
-| `useUrlParams()`     | URL query parameters                        |
-| `useAuthorization()` | Parse Authorization header                  |
-| `useAccept()`        | Check Accept header                         |
-| `useLogger()`        | Event-scoped logger                         |
-
-See the [Wooks documentation](https://wooks.moost.org) for full composable reference.
+Takes the options of `app.listen()`. `app.listen()` works too, WebSockets included.
 
 ## Development
 
 ```bash
-npm install       # install dependencies
-npm test          # run tests (vitest)
-npm run build     # build for distribution
-npm run lint      # lint with oxlint
-npm run fmt       # format with oxfmt
+pnpm install
+pnpm test
+pnpm build
 ```
 
 ## License

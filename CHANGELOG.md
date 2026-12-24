@@ -1,3 +1,11 @@
+# 0.8.0 (2026-12-24)
+
+- Works with wooks 0.8; all options of `createHttpApp()` take effect (`trustProxy`, `compression`, `transformErrorBody`, `resolveLocale` and `exposeErrors` were ignored).
+- WebSockets work through `listen()`.
+- A `Wooks` instance can be passed as the third argument.
+- The text of unexpected errors is not sent to the client.
+- Wooks runs as an `onRequest` hook: Fastify routes keep their body parsers, `@fastify/cors` and other plugins with a catch-all route work, headers set by plugins reach the answers of Wooks, bodies are not limited to 1 MB and can be streamed. When both have a route for a path, Wooks answers.
+
 # [0.3.0](https://github.com/wooksjs/fastify-adapter/compare/v0.2.1...v0.3.0) (2023-05-28)
 
 

@@ -1,24 +1,24 @@
-import { createHttpContext, HttpError, rawBodySlot, TWooksHttpOptions, WooksHttp } from '@wooksjs/event-http'
-import { current } from '@wooksjs/event-core'
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import type { TWooksHandler } from 'wooks'
+import type { TWooksHttpOptions } from "@wooksjs/event-http";
+import { WooksHttp } from "@wooksjs/event-http";
+import type { FastifyInstance } from "fastify";
+import type { Wooks, WooksAdapterBase } from "wooks";
 
 export interface TWooksFastifyOptions extends TWooksHttpOptions {
     /**
-     * When true, respond with 404 for unmatched Wooks routes
-     * instead of delegating to Fastify's not-found handler.
+     * When true, Wooks answers 404 when neither Wooks nor Fastify has a route,
+     * instead of Fastify's not-found handler.
      * @default false
      */
-    raise404?: boolean
+    raise404?: boolean;
 }
 
 /**
  * Fastify adapter for Wooks.
  *
  * Uses Wooks routing and composables on top of a Fastify application.
- * Registers itself as a catch-all route — requests matching Wooks routes
- * are handled by Wooks; unmatched requests fall through to Fastify's
- * not-found handler.
+ * Registers itself as an `onRequest` hook — requests matching Wooks routes
+ * are handled by Wooks; unmatched requests go on to the routes of Fastify.
+ * Takes all options of `createHttpApp()`.
  *
  * @example
  * ```ts
@@ -34,107 +34,79 @@ export interface TWooksFastifyOptions extends TWooksHttpOptions {
  *     return { hello: get('name') }
  * })
  *
- * app.listen({ port: 3000 })
+ * wooks.listen({ port: 3000 })
  * ```
  */
 export class WooksFastify extends WooksHttp {
-    protected fastifyApp: FastifyInstance
-    protected fastifyOpts: TWooksFastifyOptions
-
-    constructor(fastifyApp: FastifyInstance, opts?: TWooksFastifyOptions) {
-        super(opts)
-        this.fastifyApp = fastifyApp
-        this.fastifyOpts = opts ?? {}
-        this.registerCatchAll()
+    constructor(
+        protected fastifyApp: FastifyInstance,
+        protected fastifyOpts: TWooksFastifyOptions = {},
+        wooks?: Wooks | WooksAdapterBase,
+    ) {
+        super(fastifyOpts, wooks);
+        this.registerHooks();
     }
 
     /**
      * Start the Fastify server and return a promise that resolves when listening.
      */
     override async listen(...args: unknown[]): Promise<void> {
-        await (this.fastifyApp.listen as (...a: unknown[]) => Promise<string>)(...args)
-        this.server = this.fastifyApp.server
+        // Fastify 5 takes one options object
+        const [port, host] = args;
+        const options =
+            typeof port === "number"
+                ? { port, host: typeof host === "string" ? host : undefined }
+                : port;
+        await this.fastifyApp.listen(options as { port?: number });
     }
 
     /**
      * Stop the Fastify server.
      */
     override async close(): Promise<unknown> {
-        await this.fastifyApp.close()
-        return undefined
+        await this.fastifyApp.close();
+        return undefined;
     }
 
-    /**
-     * Registers a catch-all route in Fastify that routes requests through Wooks.
-     * Matched routes are handled by Wooks; unmatched requests call reply.callNotFound().
-     */
-    private registerCatchAll() {
-        const ctxOptions = this.eventContextOptions
-        const requestLimits = this.fastifyOpts.requestLimits
-        const defaultHeaders = this.fastifyOpts.defaultHeaders
-        const notFoundHandler = this.fastifyOpts.onNotFound
-        const raise404 = this.fastifyOpts.raise404
+    private registerHooks() {
+        const { raise404, onNotFound } = this.fastifyOpts;
+        const answerAll = raise404 || onNotFound ? this.getServerCb() : undefined;
 
-        // Disable Fastify's built-in body parsing so raw body is available to Wooks
-        this.fastifyApp.removeAllContentTypeParsers()
-        this.fastifyApp.addContentTypeParser(
-            '*',
-            { parseAs: 'buffer' },
-            (_req: FastifyRequest, body: Buffer, done: (err: null, body: Buffer) => void) => {
-                done(null, body)
-            },
-        )
+        this.fastifyApp.addHook("onReady", (done) => {
+            this.attachServer(this.fastifyApp.server);
+            if (this.hasUpgradeHandler()) {
+                this.fastifyApp.server.on("upgrade", this.getUpgradeCb());
+            }
+            done();
+        });
 
-        this.fastifyApp.all('/*', (request: FastifyRequest, reply: FastifyReply) => {
-            const req = request.raw
-            const res = reply.raw
-            const response = new this.ResponseClass(res, req, ctxOptions.logger, defaultHeaders)
-            const method = req.method || ''
-            const url = req.url || ''
-
-            createHttpContext(ctxOptions, { req, response, requestLimits }, () => {
-                const ctx = current()
-
-                // Fastify consumes the raw request stream before our handler runs.
-                // Seed the already-parsed body into the wooks context so useRequest().rawBody() works.
-                if (request.body !== undefined && request.body !== null) {
-                    const buf = Buffer.isBuffer(request.body)
-                        ? request.body
-                        : Buffer.from(request.body as string)
-                    ctx.set(rawBodySlot, Promise.resolve(buf))
+        // before Fastify reads the body: the body composables read it, with their own limits
+        this.fastifyApp.addHook("onRequest", (request, reply, done) => {
+            const { raw } = reply;
+            // set by Fastify plugins before this one (CORS, security headers)
+            const headers = Object.entries(reply.getHeaders());
+            for (const [name, value] of headers) {
+                if (value !== undefined) {
+                    raw.setHeader(name, value);
                 }
-
-                const handlers = this.wooks.lookupHandlers(method, url, ctx)
-
-                if (handlers || notFoundHandler) {
-                    const result = this.processHandlers(
-                        handlers || [notFoundHandler as TWooksHandler],
-                        ctx,
-                        response,
-                    )
-                    if (
-                        result !== null &&
-                        result !== undefined &&
-                        typeof (result as Promise<unknown>).then === 'function'
-                    ) {
-                        ;(result as Promise<unknown>).catch((error: unknown) => {
-                            this.logger.error('Internal error, please report', error as Error)
-                            this.respond(error, response, ctx)
-                        })
-                    }
-                    return result
+            }
+            let passed = false;
+            const handle =
+                answerAll && request.is404
+                    ? answerAll
+                    : this.getServerCb(() => {
+                          passed = true;
+                      });
+            handle(request.raw, raw);
+            if (passed) {
+                for (const [name] of headers) {
+                    raw.removeHeader(name);
                 }
-
-                // No Wooks route matched
-                if (raise404) {
-                    const error = new HttpError(404)
-                    this.respond(error, response, ctx)
-                    return error
-                }
-
-                // Delegate to Fastify's not-found handler
-                reply.callNotFound()
-            })
-        })
+                done();
+            } else {
+                // Fastify leaves the answer to Wooks
+                reply.hijack();
+            }
+        });
     }
 }
